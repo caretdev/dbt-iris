@@ -71,6 +71,8 @@ jobs:
         run: |
           tox -e py310,py311,py312
 
+      - name: Run pre-commit hooks
+        run: pre-commit run --all-files --show-diff-on-failure
 
   # dbt-tests-adapter suites against IRIS Community release images, run as a service container.
   functional:
@@ -120,10 +122,48 @@ jobs:
       - name: Functional tests
         run: python -m pytest -q -rs tests/functional
 
+  # Python models run inside IRIS's Embedded Python and need pandas and sqlalchemy-iris there.
+  python-models:
+    name: python-models
+    runs-on: ubuntu-latest
+    services:
+      iris:
+        image: containers.intersystems.com/intersystems/iris-community:latest-preview
+        ports:
+          - 1972:1972
+    env:
+      DBT_IRIS_HOST: localhost
+      DBT_IRIS_PORT: "1972"
+      DBT_IRIS_USER: SuperUser
+      DBT_IRIS_PASS: SYS
+      DBT_IRIS_PYTHON_MODELS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Wait for IRIS, unexpire passwords, install packages into IRIS's Python
+        run: |
+          for _ in $(seq 1 60); do
+            docker exec ${{ job.services.iris.id }} iris qlist | grep -q running && break
+            sleep 5
+          done
+          printf ' do ##class(Security.Users).UnExpireUserPasswords("*")\n halt\n' \
+            | docker exec -i ${{ job.services.iris.id }} iris session IRIS -U %SYS
+          docker exec ${{ job.services.iris.id }} sh -c \
+            'python3 -m venv /tmp/pipv && /tmp/pipv/bin/pip install -q --target /usr/irissys/mgr/python pandas sqlalchemy sqlalchemy-iris'
+      - name: Install
+        run: |
+          pip install --upgrade pip
+          pip install -e . dbt-tests-adapter "pytest~=7.4" pytest-dotenv flaky freezegun
+      - name: Python model tests
+        run: python -m pytest -q -rs tests/functional/adapter/test_python_model.py tests/functional/adapter/test_hash.py
+
   build:
     needs:
       - code-quality
       - functional
+      - python-models
     name: build packages
 
     runs-on: ubuntu-latest
