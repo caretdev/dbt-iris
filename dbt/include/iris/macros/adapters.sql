@@ -30,6 +30,21 @@ dbt docs: https://docs.getdbt.com/docs/contributing/building-a-new-adapter
   dbt_scd_id values stay valid.
 #}
 {% macro create_function_hash() -%}
+  {#
+    A namespace that 1.9.x used has its Embedded Python HASH. Replacing that function in place
+    leaves IRIS 2026.3 failing every later HASH call with "Invalid number of parameters" (a
+    cached query for the old function), so it is dropped first. The native function is replaced
+    in place on later runs, which does not cause this.
+  #}
+  {% set old_hash = run_query(
+      "select count(*) from information_schema.routines"
+      ~ " where routine_schema = 'SQLUser' and routine_name = 'HASH'"
+      ~ " and routine_definition like '%hashlib%'") %}
+  {% if old_hash and old_hash.rows[0][0] > 0 %}
+    {% call statement('_', auto_begin=False) -%}
+      DROP FUNCTION HASH
+    {%- endcall %}
+  {% endif %}
   {% call statement('_', auto_begin=False) -%}
     CREATE OR REPLACE FUNCTION HASH(alg VARCHAR(''), str VARCHAR(''))
     PROCEDURE

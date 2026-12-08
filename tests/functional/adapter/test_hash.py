@@ -71,3 +71,58 @@ class TestHashWithoutEmbeddedPython:
         (sha,) = project.run_sql("select HASH('sha256', 'abc')", fetch="one")
         assert md5 == "900150983cd24fb0d6963f7d28e17f72"
         assert sha == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+
+_OLD_HASH = _OLD.replace("DBT_TEST_HASH_PY", "HASH").replace("{{", "{").replace("}}", "}")
+
+
+def _connect(project):
+    """A connection of its own: IRIS shares cached queries between connections."""
+    import iris.dbapi
+
+    creds = project.adapter.config.credentials
+    return iris.dbapi.connect(
+        hostname=creds.hostname,
+        port=creds.port,
+        namespace=creds.database,
+        username=creds.username,
+        password=creds.password,
+    )
+
+
+def _select_hash(project):
+    conn = _connect(project)
+    try:
+        cursor = conn.cursor()
+        cursor.execute("select HASH('md5', 'abc')")
+        return cursor.fetchone()[0]
+    finally:
+        conn.close()
+
+
+class TestHashReplacesThe19xFunction:
+    """A namespace that 1.9.x used still has its Embedded Python HASH. Replacing that function
+    in place leaves IRIS 2026.3 answering every later HASH call with "Invalid number of
+    parameters"; installing the native function must leave HASH working."""
+
+    @pytest.fixture(scope="class")
+    def models(self):
+        return {"dummy.sql": "select 1 as id"}
+
+    def test_upgrade_from_the_python_function(self, project):
+        conn = _connect(project)
+        try:
+            cursor = conn.cursor()
+            try:
+                cursor.execute("DROP FUNCTION HASH")
+            except Exception:  # noqa: BLE001 - not there yet
+                pass
+            try:
+                cursor.execute(_OLD_HASH)
+                assert _select_hash(project) == "900150983cd24fb0d6963f7d28e17f72"
+            except Exception as e:  # noqa: BLE001
+                pytest.skip(f"Embedded Python not available to create the 1.9.x function: {e}")
+            _create_hash(project)
+            assert _select_hash(project) == "900150983cd24fb0d6963f7d28e17f72"
+        finally:
+            conn.close()
