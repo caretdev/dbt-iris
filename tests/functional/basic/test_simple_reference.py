@@ -177,7 +177,7 @@ def project_config_update():
         },
         # IRIS GROUP BY returns a string column's upper-case collation value ('FEMALE') unless
         # the column's collation is exact; the expected seed has 'Female'.
-        "seeds": {"quote_columns": False, "+iris_collation": "exact"},
+        "seeds": {"+quote_columns": False, "+iris_collation": "exact"},
     }
 
 
