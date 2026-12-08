@@ -283,7 +283,7 @@ class IRISAdapter(SQLAdapter):
         exists = True if schema in [row[0] for row in results] else False
         return exists
 
-    def list_relations_without_caching(self, schema_relation: IRISRelation) -> List[IRISRelation]:
+    def list_relations_without_caching(self, schema_relation: BaseRelation) -> List[BaseRelation]:
         kwargs = {"schema_relation": schema_relation}
         try:
             results = self.execute_macro(LIST_RELATIONS_MACRO_NAME, kwargs=kwargs)
@@ -294,7 +294,7 @@ class IRISAdapter(SQLAdapter):
                 logger.debug(f"{description} {schema_relation}: {e.msg}")
             return []
 
-        relations = []
+        relations: List[BaseRelation] = []
         _database = schema_relation.database
         for row in results:
             if len(row) != 4:
