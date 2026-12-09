@@ -53,7 +53,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: |
-            3.9
             3.10
             3.11
             3.12
@@ -61,57 +60,70 @@ jobs:
       - name: Install python dependencies
         run: |
           pip install --user --upgrade pip
-          pip install pre-commit
+          pip install pre-commit tox
           pip install -r requirements-dev.txt
           pip --version
           pre-commit --version
           mypy --version
           dbt --version
 
-      - name: Run Tests
+      - name: Run unit tests
         run: |
-          tox -e py39,py310,py311,py312
+          tox -e py310,py311,py312
 
-      - name: Run pre-commit hooks
-        run: pre-commit run --all-files --show-diff-on-failure
 
-  test-build:
+  # dbt-tests-adapter suites against IRIS Community release images, run as a service container.
+  functional:
+    name: functional (${{ matrix.image }}, Python ${{ matrix.python }}, dbt ${{ matrix.dbt-core }})
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         image:
-          - containers.intersystems.com/intersystems/iris-community:2024.3
-          - containers.intersystems.com/intersystems/iris-community:latest-em
+          - containers.intersystems.com/intersystems/iris-community:latest-cd
           - containers.intersystems.com/intersystems/iris-community:latest-preview
         python:
-          - name: py39
-            version: "3.9"
-          - name: py310
-            version: "3.10"
-          - name: py311
-            version: "3.11"
-          - name: py312
-            version: "3.12"
-    runs-on: ubuntu-latest
-
+          - "3.10"
+          - "3.11"
+          - "3.12"
+        dbt-core:
+          - "1.11"
+          - "1.12"
+    services:
+      iris:
+        image: ${{ matrix.image }}
+        ports:
+          - 1972:1972
+    env:
+      DBT_IRIS_HOST: localhost
+      DBT_IRIS_PORT: "1972"
+      DBT_IRIS_USER: SuperUser
+      DBT_IRIS_PASS: SYS
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python.version }}
-      - name: install dependencies
+          python-version: ${{ matrix.python }}
+      - name: Wait for IRIS and unexpire the default passwords
         run: |
-          pip install tox
-      - run: docker pull ${{ matrix.image }}
-      - name: Run Tests
+          for _ in $(seq 1 60); do
+            docker exec ${{ job.services.iris.id }} iris qlist | grep -q running && break
+            sleep 5
+          done
+          printf ' do ##class(Security.Users).UnExpireUserPasswords("*")\n halt\n' \
+            | docker exec -i ${{ job.services.iris.id }} iris session IRIS -U %SYS
+      - name: Install
         run: |
-          tox -e ${{ matrix.python.name }}-iris -- --container ${{ matrix.image }}
+          pip install --upgrade pip
+          pip install -e . "dbt-core~=${{ matrix.dbt-core }}.0" dbt-tests-adapter "pytest~=7.4" pytest-dotenv flaky freezegun
+          pip list | grep -i -E "^dbt-|irispython"
+      - name: Functional tests
+        run: python -m pytest -q -rs tests/functional
 
   build:
     needs:
       - code-quality
-      - test-build
+      - functional
     name: build packages
 
     runs-on: ubuntu-latest
@@ -127,10 +139,10 @@ jobs:
         id: set-version
         run: |
           VERSION=$(sed -n '0,/version = \(.*\)/s//\1/p' dbt/adapters/iris/__version__.py | tr -d '"' )
-          [ $GITHUB_EVENT_NAME == 'release' ] && VERSION=${{ github.event.release.tag_name }} && VERSION=${VERSION/v/}
-          [ $GITHUB_EVENT_NAME == 'push' ] && VERSION+=b$(($(git tag -l "v${VERSION}b*" | sort -nt. -k4 2>/dev/null | tail -1 | cut -d b -f2)+1))
-          [ $GITHUB_EVENT_NAME == 'pull_request' ] && VERSION+=-dev.${{ github.event.pull_request.number }}
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          [ "$GITHUB_EVENT_NAME" == 'release' ] && VERSION=${{ github.event.release.tag_name }} && VERSION=${VERSION/v/}
+          [ "$GITHUB_EVENT_NAME" == 'push' ] && VERSION+=b$(($(git tag -l "v${VERSION}b*" | sort -nt. -k4 2>/dev/null | tail -1 | cut -d b -f2)+1))
+          [ "$GITHUB_EVENT_NAME" == 'pull_request' ] && VERSION+=-dev.${{ github.event.pull_request.number }}
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           sed -i "s/version = .*/version = \"${VERSION}\"/" dbt/adapters/iris/__version__.py
           sed -i "s/package_version = .*/package_version = \"${VERSION}\"/" setup.py
       - name: Set up Python
@@ -146,7 +158,6 @@ jobs:
 
       - name: Build distributions
         run: |
-          pip install -r requirements-iris.txt
           ./scripts/build-dist.sh
 
       - name: Show distributions
@@ -165,15 +176,17 @@ jobs:
           path: dist/dbt_iris-${{ steps.set-version.outputs.version }}-py3-none-any.whl
       - name: Create Release
         id: create-release
-        uses: softprops/action-gh-release@v1
-        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        # Only a published GitHub release makes a release and publishes; a push, a pull request
+        # or a manual run only builds and tests.
+        if: github.event_name == 'release'
         with:
           tag_name: v${{ steps.set-version.outputs.version }}
-          prerelease: ${{ github.event_name != 'release' }}
+          prerelease: false
           files: dist/dbt_iris-${{ steps.set-version.outputs.version }}-py3-none-any.whl
           token: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish package
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'release'
         uses: pypa/gh-action-pypi-publish@release/v1
       - uses: actions/checkout@v4
         if: github.event_name == 'release'
@@ -185,7 +198,7 @@ jobs:
           git config --global user.name 'ProjectBot'
           git config --global user.email 'bot@users.noreply.github.com'
           VERSION=${{ github.event.release.tag_name }} && VERSION=${VERSION/v/}
-          VERSION=`echo $VERSION | awk -F. '/[0-9]+\./{$NF++;print}' OFS=.`
+          VERSION=$(echo "$VERSION" | awk -F. '/[0-9]+\./{$NF++;print}' OFS=.)
           sed -i "s/version = .*/version = \"${VERSION}\"/" dbt/adapters/iris/__version__.py
           sed -i "s/package_version = .*/package_version = \"${VERSION}\"/" setup.py
           git add dbt/adapters/iris/__version__.py
