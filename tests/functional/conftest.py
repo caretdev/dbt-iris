@@ -38,6 +38,7 @@ def pytest_configure(config):
 
     # testcontainers is only needed with --container; it also pins an older driver.
     from testcontainers.iris import IRISContainer
+
     print("Starting IRIS container:", image)
     iris = IRISContainer(
         image,
