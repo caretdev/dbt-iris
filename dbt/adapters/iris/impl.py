@@ -1,4 +1,5 @@
 from typing import Optional, List, Tuple
+import base64
 import re
 import agate
 from dbt_common.exceptions import MacroArgTypeError
@@ -13,6 +14,7 @@ from dbt.adapters.iris import IRISConnectionManager
 from dbt.adapters.iris import IRISColumn
 from dbt.adapters.iris import IRISRelation
 from dbt.adapters.iris import capabilities
+from dbt.adapters.iris import materialized_view
 from dbt.adapters.iris.connections import _server_key
 
 LIST_SCHEMAS_MACRO_NAME = "list_schemas"
@@ -128,6 +130,31 @@ class _SqlScanner:
             return recursive, ctes, close, sql[close:]
 
 
+_STRING_TYPES = {
+    "varchar",
+    "char",
+    "character",
+    "character varying",
+    "nvarchar",
+    "nchar",
+    "string",
+}
+_STREAM_TYPES = {"longvarchar", "longvarbinary", "text", "ntext", "clob", "blob", "image"}
+_TEMPORAL_TYPES = {"date", "time", "timestamp", "datetime", "smalldatetime", "posixtime"}
+_MAX_STRING = 3641144  # IRIS's longest string; a stream is compared on this many characters
+
+
+def _comparable(quoted: str, dtype: str) -> str:
+    """A column expression whose value EXCEPT compares the way other databases do."""
+    if dtype in _STREAM_TYPES:
+        return f"%EXACT(SUBSTRING({quoted}, 1, {_MAX_STRING}))"
+    if dtype in _STRING_TYPES:
+        return f"%EXACT({quoted})"
+    if dtype in _TEMPORAL_TYPES:
+        return f"%EXACT(CAST({quoted} AS VARCHAR(64)))"
+    return quoted
+
+
 def split_leading_ctes(sql: str) -> Tuple[str, str]:
     """Split ``WITH a AS (...), b AS (...) <body>`` into (cte_prefix, body).
 
@@ -187,6 +214,40 @@ def flatten_nested_ctes(sql: str) -> str:
     return head + ",\n".join(f"{h} as ({b})" for h, b in flat) + "\n" + body.lstrip("\n")
 
 
+def python_procedure_body(code: str, name: str) -> str:
+    """The body of the stored procedure that runs a Python model inside IRIS.
+
+    IRIS re-indents every line of a LANGUAGE PYTHON body, which changes multi-line strings, and
+    has trouble with comment lines. The model's code is therefore sent as one base64 line and run
+    with exec, so no line of it reaches IRIS's compiler.
+    """
+    encoded = base64.b64encode(code.encode("utf-8")).decode("ascii")
+    return (
+        "import base64\n"
+        f'exec(compile(base64.b64decode("{encoded}").decode("utf-8"), "{name}", "exec"), '
+        '{"__name__": "__dbt_python_model__"})\n'
+        'return "OK"'
+    )
+
+
+# Strings, quoted identifiers, comments and statement separators, so a ";" inside any of the
+# first four does not split.
+_STATEMENT_TOKENS = re.compile(
+    r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|--[^\n]*|/\*.*?\*/|;", re.DOTALL
+)
+
+
+def split_statements(sql: str) -> List[str]:
+    """Split a script into statements; IRIS runs one statement per call."""
+    pieces, start = [], 0
+    for m in _STATEMENT_TOKENS.finditer(sql):
+        if m.group() == ";":
+            pieces.append(sql[start : m.start()])
+            start = m.end()
+    pieces.append(sql[start:])
+    return [p.strip() for p in pieces if p.strip()]
+
+
 class IRISAdapter(SQLAdapter):
     """
     Controls actual implmentation of adapter, and ability to override certain methods.
@@ -208,12 +269,26 @@ class IRISAdapter(SQLAdapter):
         CTEs, then return (cte_prefix, body) so the prefix can be hoisted."""
         return split_leading_ctes(flatten_nested_ctes(sql))
 
+    @available
+    def materialized_view_mode(self, value) -> str:
+        """'table' or 'view' for iris_materialized_view_as; anything else is a compile error."""
+        return materialized_view.resolve_mode(value)
+
+    @available
+    def materialized_view_warning(self, invocation_id, nodes, selected) -> str:
+        """The warning listing materialized_view models on the table default, once per run."""
+        names = materialized_view.models_on_default(nodes, selected)
+        if names and materialized_view.first_time(invocation_id):
+            return materialized_view.warning_text(names)
+        return ""
+
     def run_sql_for_tests(self, sql, fetch, conn):
         # intersystems-irispython 5.x DataRow objects are proxies onto the cursor;
         # dbt's test utilities read them after this method returns. Copy them out.
         cursor = conn.handle.cursor()
         try:
-            cursor.execute(sql)
+            for statement in split_statements(sql):
+                cursor.execute(statement)
             if hasattr(conn.handle, "commit"):
                 conn.handle.commit()
             if fetch == "one":
@@ -317,8 +392,28 @@ class IRISAdapter(SQLAdapter):
         column_names: Optional[List[str]] = None,
         except_operator: str = "EXCEPT",
     ) -> str:
-        # TODO: IRIS does not support WITH and EXCEPT, no idea how to implement it, yet
-        return "SELECT 0,0"
+        """Row-count difference and number of rows in one relation but not the other, both
+        directions, as dbt's test helper check_relations_equal expects.
+
+        A bare EXCEPT on IRIS compares strings under SQLUPPER (case and trailing spaces
+        ignored), never matches a stream column, and compares a DATE with a VARCHAR by the
+        DATE's internal value. So each column is normalised by its own type on each side:
+        strings exact, streams by content, dates and times as their ODBC text."""
+        columns_a = self.get_columns_in_relation(relation_a)
+        columns_b = self.get_columns_in_relation(relation_b)
+        names = column_names or [c.name for c in columns_a]
+
+        def select_list(columns) -> str:
+            types = {c.name.lower(): (c.dtype or "").lower() for c in columns}
+            return ", ".join(_comparable(self.quote(n), types.get(n.lower(), "")) for n in names)
+
+        a, b, op = relation_a, relation_b, except_operator
+        cols_a, cols_b = select_list(columns_a), select_list(columns_b)
+        return (
+            f"select (select count(*) from {a}) - (select count(*) from {b}), "
+            f"(select count(*) from (select {cols_a} from {a} {op} select {cols_b} from {b}) x) + "
+            f"(select count(*) from (select {cols_b} from {b} {op} select {cols_a} from {a}) y)"
+        )
 
     def get_missing_columns(
         self, from_relation: IRISRelation, to_relation: IRISRelation
@@ -358,16 +453,13 @@ class IRISAdapter(SQLAdapter):
         schema = parsed_model["schema"]
         identifier = parsed_model["alias"]
 
-        # IRIS Has issues with Python's comments
-        compiled_code = re.sub(r"^[\s\t]*#.*$", "", compiled_code, flags=re.M)
-
         proc_name = f'"{schema}"."{identifier}__dbt_sp"'
         create_procedure = f"""
 CREATE OR REPLACE PROCEDURE {proc_name} ()
 RETURNS VARCHAR(10)
 LANGUAGE PYTHON
 {{
-{compiled_code}
+{python_procedure_body(compiled_code, f"{schema}.{identifier}")}
 }}
 """
 
