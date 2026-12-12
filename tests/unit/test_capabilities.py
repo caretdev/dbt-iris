@@ -225,6 +225,101 @@ class TestRecursiveCheck(unittest.TestCase):
         self.assertFalse(caps.uses_recursive_cte("select recursive_flag from t"))
 
 
+def _iris_err(code, text, msg):
+    return Exception(
+        "<SQL ERROR>; Details: [SQLCODE: <%d>:<%s>]\n[Location: <Prepare>]\n[%%msg: < %s>]"
+        % (code, text, msg)
+    )
+
+
+class TestCteFailureOnOlderReleases(unittest.TestCase):
+    """IRIS before 2026.1 refuses or mishandles CTEs that dbt writes. The failures below are the
+    ones the functional suite hit on 2024.1.7, 2024.3.1, 2025.1.6, 2025.2 and 2025.3 (2026-12-12);
+    each must come back as a message that names the release and the 2026.1 floor."""
+
+    VIEW = "create view s.v as with a as (select 1 as n) select n from a"
+    WITH_FOUND = _iris_err(-1, "Invalid SQL statement", "SELECT expected, WITH found ^   as with")
+
+    def _explained(self, sql, exc, version):
+        with self.assertRaises(DbtRuntimeError) as ctx:
+            caps.check_cte_failure(sql, exc, lambda: version)
+        return str(ctx.exception)
+
+    def test_view_starting_with_with_on_2025_3(self):
+        msg = self._explained(self.VIEW, self.WITH_FOUND, "2025.3 (Build 226U)")
+        self.assertIn("IRIS 2025.3 (Build 226U)", msg)
+        self.assertIn("2026.1 or later", msg)
+        self.assertIn("SELECT expected, WITH found", msg)  # the IRIS error is kept
+
+    def test_duplicate_cte_on_2025_1(self):
+        sql = "create view s.customers as with source as (select 1 as id) select id from source"
+        exc = _iris_err(-382, "CTE defined more than once", "CTE 'source' defined more than once.")
+        msg = self._explained(sql, exc, "2025.1.6 (Build 814U)")
+        self.assertIn("IRIS 2025.1.6 (Build 814U)", msg)
+        self.assertIn("CTE 'source' defined more than once", msg)
+
+    def test_duplicate_cte_from_a_view_on_2025_1(self):
+        # The view was created; selecting from it fails, and the statement itself has no WITH.
+        sql = 'select count(*) from (select * from "s"."view_model") z'
+        exc = _iris_err(
+            -382,
+            "CTE defined more than once",
+            "CTE '__dbt__cte__ephemeral' defined more than once.",
+        )
+        msg = self._explained(sql, exc, "2025.1.6 (Build 814U)")
+        self.assertIn("or in a view it reads", msg)
+
+    def test_cte_name_read_as_a_table_on_2024_1(self):
+        sql = (
+            "insert into s.snap select * from (with insertions as (select 1 as id) "
+            "select id from insertions) x"
+        )
+        exc = _iris_err(-30, "Table or view not found", "Table 'SQLUSER.INSERTIONS' not found")
+        msg = self._explained(sql, exc, "2024.1.7 (Build 1007U)")
+        self.assertIn("IRIS 2024.1.7 (Build 1007U)", msg)
+
+    def test_quoted_cte_name_read_as_a_table(self):
+        sql = 'with "Final" as (select 1 as id) select id from "Final"'
+        exc = _iris_err(-30, "Table or view not found", "Table 'SQLUSER.FINAL' not found")
+        self._explained(sql, exc, "2024.1.7 (Build 1007U)")
+
+    def test_a_real_missing_table_is_left_alone(self):
+        sql = "with insertions as (select id from s.orders) select id from insertions"
+        exc = _iris_err(-30, "Table or view not found", "Table 'S.ORDERS' not found")
+        caps.check_cte_failure(sql, exc, lambda: "2024.1.7 (Build 1007U)")
+
+    def test_supported_release_is_left_alone(self):
+        for version in ("2026.1 (Build 234U)", "2026.3.0L (Build 196U)", "2027.1 (Build 1U)"):
+            caps.check_cte_failure(self.VIEW, self.WITH_FOUND, lambda: version)
+
+    def test_unknown_release_is_left_alone(self):
+        caps.check_cte_failure(self.VIEW, self.WITH_FOUND, lambda: None)
+
+    def test_statement_without_a_cte_is_left_alone(self):
+        def describe():
+            raise AssertionError("should not read the version")
+
+        caps.check_cte_failure("select 'with a as (' as s", self.WITH_FOUND, describe)
+        caps.check_cte_failure("-- with a as (\nselect 1", self.WITH_FOUND, describe)
+
+    def test_other_errors_never_read_the_version(self):
+        def describe():
+            raise AssertionError("should not read the version")
+
+        other = _iris_err(-29, "Field not found in the applicable tables", "Field 'X' not found")
+        caps.check_cte_failure(self.VIEW, other, describe)
+        caps.check_cte_failure(self.VIEW, Exception("connection lost"), describe)
+
+    def test_uses_cte(self):
+        self.assertTrue(caps.cte_names("with a as (select 1) select * from a"))
+        self.assertEqual(
+            caps.cte_names("WITH a(n) AS (select 1), b AS (select 2) select 1"), {"A", "B"}
+        )
+        self.assertEqual(caps.cte_names('/* c */ with "Final" as (select 1) select 1'), {"FINAL"})
+        self.assertFalse(caps.cte_names("select x from t where name like 'with a as ('"))
+        self.assertFalse(caps.cte_names("select a, b as c from t"))
+
+
 if __name__ == "__main__":
     unittest.main()
 

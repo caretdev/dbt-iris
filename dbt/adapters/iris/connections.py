@@ -241,6 +241,13 @@ class IRISConnectionManager(SQLConnectionManager):
                     break
                 except Exception as e:
                     if attempt == _LOCK_RETRIES or not _is_class_lock_conflict(e, sql):
+                        capabilities.check_cte_failure(
+                            sql,
+                            e,
+                            lambda: capabilities.server_version(
+                                _server_key(connection), connection.handle
+                            ),
+                        )
                         raise
                     logger.debug(f"dbt-iris: lock held by another process, retry {attempt + 1}")
                     time.sleep(min(0.25 * (2**attempt), 4.0))

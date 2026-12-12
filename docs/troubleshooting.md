@@ -102,6 +102,25 @@ itself never writes recursive SQL, so this is always SQL from your project.
 [configs page](dbt-docs-site/iris-configs.md#recursive-ctes) has a pattern that works on any IRIS.
 For a hierarchy of unknown depth, walk it in a Python model.
 
+### `IRIS ... could not run this statement because of a WITH clause (a common table expression) in it or in a view it reads.`
+
+The message goes on: "IRIS releases before 2026.1 refuse or mishandle some CTEs, and dbt writes
+most views and every ephemeral model with one. dbt-iris needs IRIS 2026.1 or later. The IRIS error
+was: ..." and ends with the error IRIS returned.
+
+**Cause.** The connected IRIS release is earlier than 2026.1, and the statement, or a view it
+reads, uses a `WITH`. The IRIS error underneath is one of these:
+
+| IRIS release              | IRIS error                                                                                           |
+| ------------------------- | ---------------------------------------------------------------------------------------------------- |
+| 2024.3, 2025.2 and 2025.3 | SQLCODE -1, "SELECT expected, WITH found", on `CREATE VIEW ... AS WITH`                              |
+| 2025.1                    | SQLCODE -382, "CTE 'source' defined more than once", on some views with a CTE                        |
+| 2024.1                    | SQLCODE -30, "Table 'SQLUSER.INSERTIONS' not found", naming a CTE, on `CREATE TABLE AS` and `INSERT` |
+
+**Fix.** Upgrade IRIS to 2026.1 or later. Until then, write the model without a `WITH`, with each
+CTE as a subquery in `FROM`; that works on 2024.1, 2025.1 and 2025.3. On 2025.3 a model with a
+`WITH` also builds as a `table`, because dbt-iris lifts the `WITH` out of `CREATE TABLE AS`.
+
 ### `dbt-iris: Column 'visited' is DATE in one UNION branch and VARCHAR in another.`
 
 The message goes on: "When IRIS builds a table from this UNION it stores the DATE values as

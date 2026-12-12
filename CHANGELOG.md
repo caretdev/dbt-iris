@@ -83,6 +83,11 @@ entry lists those changes too, so it covers everything since 1.9.x.
   that uses `WITH RECURSIVE` on a server that does not accept it fails before it runs, with a
   message naming the IRIS version and pointing to a fixed-depth pattern that works on any IRIS.
   Only SQL errors answer the check; a dropped connection does not.
+- On IRIS releases before 2026.1, a statement that fails because of a `WITH` clause (IRIS
+  2024.3, 2025.2 and 2025.3 refuse a view that starts with `WITH`; 2024.1 and 2025.1 mishandle
+  some CTEs)
+  fails with a message naming the IRIS release and the 2026.1 minimum, followed by the IRIS
+  error. 2026.1 and later are unaffected.
 - `profile_template.yml` for `dbt init`.
 
 ### Changes

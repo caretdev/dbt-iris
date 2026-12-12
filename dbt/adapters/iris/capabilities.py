@@ -7,6 +7,10 @@ Two capabilities change what the adapter does:
 - ``recursive_cte``: whether the server accepts ``WITH RECURSIVE``. A statement that uses it on
   a server that does not is refused before it runs, with a message naming the capability.
 
+Releases before 2026.1 also refuse or mishandle some CTEs that dbt writes.
+That is not probed: a CTE statement that fails there in one of the known ways is reported with a
+message naming the release and the 2026.1 floor (``check_cte_failure``).
+
 The probes have no side effects: the MERGE probe targets a table that does not exist, so a
 server that understands MERGE answers "table not found" and one that does not answers with a
 syntax error.
@@ -40,6 +44,18 @@ RECURSIVE_REFUSED = (
     '"Recursive CTEs" in the dbt-iris docs for a pattern), or run it on an IRIS release that '
     "supports recursive CTEs."
 )
+CTE_NEEDS_2026_1 = (
+    "IRIS {version} could not run this statement because of a WITH clause (a common table "
+    "expression) in it or in a view it reads. IRIS releases before 2026.1 refuse or mishandle "
+    "some CTEs, and dbt writes most views and every ephemeral model with one. dbt-iris needs IRIS "
+    "2026.1 or later. The IRIS error was: {error}"
+)
+# The name of each CTE: after WITH [RECURSIVE] or a comma, a name, an optional column list, AS (
+_CTE_NAME = re.compile(
+    r'(?:\bwith(?:\s+recursive)?|,)\s*("[^"]+"|\w+)\s*(?:\([^()]*\)\s*)?as\s*\(', re.IGNORECASE
+)
+_NOT_FOUND_TABLE = re.compile(r"Table '(?:[^'.]+\.)?([^'.]+)' not found", re.IGNORECASE)
+_FIRST_CTE_RELEASE = (2026, 1)
 _ZVERSION = re.compile(r"\)\s+(\d{4}\.\d[\w.]*\s+\(Build\s+\w+\))")
 
 
@@ -162,3 +178,38 @@ def check_statement(
         raise DbtRuntimeError(
             RECURSIVE_REFUSED.format(version=f" (IRIS {version})" if version else "")
         )
+
+
+def cte_names(sql: str) -> set:
+    """The upper-cased names of the CTEs a statement defines, ignoring literals and comments."""
+    masked = _LITERALS_AND_COMMENTS.sub(" ", sql)
+    return {m.group(1).strip('"').upper() for m in _CTE_NAME.finditer(masked)}
+
+
+def _cte_signature(exc: BaseException, names: set) -> bool:
+    """Whether an IRIS error is one of the ways releases before 2026.1 fail on a CTE."""
+    code, text = sqlcode(exc), str(exc)
+    if code == -382:
+        return True  # 2025.1: "CTE '...' defined more than once", also from a view's CTE
+    if code == -1:
+        return bool(names) and "WITH found" in text  # 2024.3, 2025.2, 2025.3: CREATE VIEW AS WITH
+    if code == -30:  # 2024.1: CTE name looked up as a table
+        m = _NOT_FOUND_TABLE.search(text)
+        return m is not None and m.group(1).upper() in names
+    return False
+
+
+def check_cte_failure(sql: str, exc: BaseException, describe: Callable[[], Optional[str]]) -> None:
+    """Re-raise a CTE failure on IRIS before 2026.1 with a message naming the release.
+
+    Called with the error a statement raised. Returns, leaving the caller to raise the original
+    error, unless the error is a known CTE failure (all but one kind need the statement to
+    define a CTE) and the server release is known and earlier than 2026.1.
+    """
+    if not _cte_signature(exc, cte_names(sql)):
+        return
+    version = describe()
+    found = release(version)
+    if found is None or found >= _FIRST_CTE_RELEASE:
+        return
+    raise DbtRuntimeError(CTE_NEEDS_2026_1.format(version=version, error=exc)) from exc

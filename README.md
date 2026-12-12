@@ -73,6 +73,12 @@ dbt-core 1.10 and Python 3.10 are the minimums; dbt Fusion is [in preview](docs/
 InterSystems driver ships no package for Alpine Linux (musl), so dbt-iris does not install there;
 use a glibc-based image such as `python:3.12-slim`.
 
+IRIS releases before 2026.1 refuse or mishandle some common table expressions (`WITH`), and dbt
+writes most views and every ephemeral model with one. On those
+releases, a model that hits this fails with a message naming the IRIS release and the 2026.1
+minimum; on 2024.3 to 2025.3, models without a `WITH` (seeds, tables, incremental models,
+snapshots) still build.
+
 ## What works
 
 - **Materializations:** `table`, `view`, `incremental`, `ephemeral` and `materialized_view` (built
