@@ -90,6 +90,99 @@ class TestCache(unittest.TestCase):
             caps.supports(("h", 1, "U"), _Handle({}), "time_travel")
 
 
+class TestProbeErrorsThatAreNotAnswers(unittest.TestCase):
+    """A probe that fails for a reason other than SQL (connection lost, timeout) says nothing
+    about the server, so it is raised and not cached as "unsupported"."""
+
+    LOST = Exception(
+        "<COMMUNICATION LINK ERROR> Failed to receive message; Details: Communication timed out"
+    )
+
+    def setUp(self):
+        caps.clear_cache()
+
+    def test_recursive_probe_raises_without_an_sqlcode(self):
+        with self.assertRaises(Exception):
+            caps.probe_recursive_cte(_Handle({"RECURSIVE": self.LOST}))
+
+    def test_merge_probe_raises_without_an_sqlcode(self):
+        with self.assertRaises(Exception):
+            caps.probe_merge(_Handle({"MERGE": self.LOST}))
+
+    def test_a_lost_connection_is_not_cached(self):
+        key = ("h", 1972, "USER")
+        with self.assertRaises(Exception):
+            caps.supports(key, _Handle({"RECURSIVE": self.LOST}), "recursive_cte")
+        self.assertTrue(caps.supports(key, _Handle({}), "recursive_cte"))
+
+
+class TestServerVersionInTheMessage(unittest.TestCase):
+    def setUp(self):
+        caps.clear_cache()
+
+    def test_parse_zversion(self):
+        self.assertEqual(
+            caps.parse_zversion(
+                "IRIS for UNIX (Ubuntu Server LTS for ARM64 Containers) 2026.2 (Build 221U) Fri Jun 26 2026 09:59:12 EDT"
+            ),
+            "2026.2 (Build 221U)",
+        )
+        self.assertEqual(
+            caps.parse_zversion(
+                "IRIS for UNIX (Ubuntu Server LTS for x86-64) 2026.3.0L (Build 196U) Wed Oct 21 2026"
+            ),
+            "2026.3.0L (Build 196U)",
+        )
+        self.assertIsNone(caps.parse_zversion("something else"))
+
+    def test_version_is_read_once_per_server(self):
+        handle = _VersionHandle("IRIS for UNIX (x) 2026.2 (Build 221U) Fri")
+        key = ("h", 1972, "USER")
+        self.assertEqual(caps.server_version(key, handle), "2026.2 (Build 221U)")
+        self.assertEqual(caps.server_version(key, handle), "2026.2 (Build 221U)")
+        self.assertEqual(handle.queries, 1)
+
+    def test_version_failure_gives_none(self):
+        self.assertIsNone(
+            caps.server_version(("h", 1, "U"), _Handle({"ZVERSION": Exception("lost")}))
+        )
+
+    def test_refusal_names_the_version_and_the_way_out(self):
+        sql = "WITH RECURSIVE r(n) AS (select 1 union all select n+1 from r where n<3) select n from r"
+        with self.assertRaises(DbtRuntimeError) as ctx:
+            caps.check_statement(sql, lambda name: False, lambda: "2026.2 (Build 221U)")
+        msg = str(ctx.exception)
+        self.assertIn("IRIS 2026.2 (Build 221U)", msg)
+        self.assertIn("Recursive CTEs", msg)
+        self.assertIn("without recursion", msg)
+
+    def test_refusal_without_a_version(self):
+        sql = "WITH RECURSIVE r(n) AS (select 1) select n from r"
+        with self.assertRaises(DbtRuntimeError) as ctx:
+            caps.check_statement(sql, lambda name: False, lambda: None)
+        self.assertIn("This IRIS server does not accept WITH RECURSIVE", str(ctx.exception))
+
+
+class _VersionHandle:
+    def __init__(self, zversion):
+        self.zversion, self.queries = zversion, 0
+
+    def cursor(self):
+        handle = self
+
+        class _C:
+            def execute(self, sql, *a):
+                handle.queries += 1
+
+            def fetchone(self):
+                return (handle.zversion,)
+
+            def close(self):
+                pass
+
+        return _C()
+
+
 class TestRecursiveCheck(unittest.TestCase):
     SQL = "create table x as WITH RECURSIVE r(n) AS (select 1 union all select n+1 from r where n<3) select n from r"
 
@@ -110,6 +203,22 @@ class TestRecursiveCheck(unittest.TestCase):
 
         caps.check_statement("with a as (select 1 as n) select n from a", ask)
         caps.check_statement("select 'with recursive' as label", ask)
+
+    def test_comments_do_not_count(self):
+        self.assertFalse(caps.uses_recursive_cte("-- with recursive is not used here\nselect 1"))
+        self.assertFalse(caps.uses_recursive_cte("/* with recursive */ select 1"))
+        self.assertFalse(caps.uses_recursive_cte("/* a\nwith recursive\nb */ select 1"))
+        self.assertTrue(
+            caps.uses_recursive_cte(
+                '/* {"app": "dbt"} */ WITH RECURSIVE r(n) AS (select 1) select n from r'
+            )
+        )
+
+    def test_comment_mention_never_asks(self):
+        def ask(name):
+            raise AssertionError("should not probe")
+
+        caps.check_statement("-- WITH RECURSIVE would be nice\nselect 1", ask)
 
     def test_case_and_whitespace(self):
         self.assertTrue(caps.uses_recursive_cte("WITH\n  recursive r AS (select 1) select 1"))

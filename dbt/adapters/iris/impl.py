@@ -12,6 +12,8 @@ from dbt.adapters.events.logging import AdapterLogger
 from dbt.adapters.iris import IRISConnectionManager
 from dbt.adapters.iris import IRISColumn
 from dbt.adapters.iris import IRISRelation
+from dbt.adapters.iris import capabilities
+from dbt.adapters.iris.connections import _server_key
 
 LIST_SCHEMAS_MACRO_NAME = "list_schemas"
 LIST_RELATIONS_MACRO_NAME = "list_relations_without_caching"
@@ -281,7 +283,7 @@ class IRISAdapter(SQLAdapter):
         exists = True if schema in [row[0] for row in results] else False
         return exists
 
-    def list_relations_without_caching(self, schema_relation: IRISRelation) -> List[IRISRelation]:
+    def list_relations_without_caching(self, schema_relation: BaseRelation) -> List[BaseRelation]:
         kwargs = {"schema_relation": schema_relation}
         try:
             results = self.execute_macro(LIST_RELATIONS_MACRO_NAME, kwargs=kwargs)
@@ -292,7 +294,7 @@ class IRISAdapter(SQLAdapter):
                 logger.debug(f"{description} {schema_relation}: {e.msg}")
             return []
 
-        relations = []
+        relations: List[BaseRelation] = []
         _database = schema_relation.database
         for row in results:
             if len(row) != 4:
@@ -380,9 +382,6 @@ LANGUAGE PYTHON
     @available
     def supports_merge(self) -> bool:
         """Whether the connected server accepts MERGE INTO (asked once per server)."""
-        from dbt.adapters.iris import capabilities
-        from dbt.adapters.iris.connections import _server_key
-
         connection = self.connections.get_thread_connection()
         return capabilities.supports(_server_key(connection), connection.handle, "merge")
 
