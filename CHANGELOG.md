@@ -1,6 +1,12 @@
 # Changelog
 
-## 2.1.0
+## 2.1.0 (unreleased)
+
+dbt-iris 2.1.0 connects only through the InterSystems driver `intersystems-irispython`, fixes
+two incremental strategies that added duplicate rows, and adds `microbatch`, current snapshot
+features and checks for what the server supports. Upgrading from 1.9.x takes one extra `pip`
+step and, for some incremental models, one full refresh: see
+[Upgrading from 1.9.x](README.md#upgrading-from-19x).
 
 2.0.0, released on 2026-12-09, contained only the switch to `intersystems-irispython`, the
 wheel that ships only the `dbt` packages, CTE hoisting and flattening, and CI fixes. This
@@ -8,70 +14,78 @@ entry lists those changes too, so it covers everything since 1.9.x.
 
 ### Breaking changes
 
-- The bundled `intersystems_iris` 3.x driver is removed. The adapter connects
-  only through `intersystems-irispython` 5.4 or later (`iris.dbapi`).
-- Requires dbt-core 1.10 or later (dbt-adapters 1.15.2 or later) and Python 3.10
-  or later.
+- The bundled `intersystems_iris` 3.x driver is removed. The adapter connects only through
+  `intersystems-irispython` 5.4 or later (`iris.dbapi`).
+- Requires dbt-core 1.10 or later (dbt-adapters 1.15.2 or later) and Python 3.10 or later.
+- `insert_overwrite` is removed. Its macro was an upsert, not an overwrite; use `merge`.
+- The wheel ships only the `dbt` packages. 1.9.2 also carried `iris`, `intersystems_iris` and
+  `irisnative`, copied in from the 3.x driver, so installing dbt-iris replaced
+  `intersystems-irispython`'s `iris/__init__.py` and uninstalling it deleted that file. Upgrading
+  from 1.9.x deletes it once more; reinstall `intersystems-irispython` afterwards.
 
-### Changes
+### Fixes
 
-- `merge` runs as `UPDATE ... FROM` plus `INSERT ... WHERE NOT EXISTS` and needs no index on
-  `unique_key`; it honours `merge_update_columns`, `merge_exclude_columns` and
-  `incremental_predicates`, and switches to `MERGE` when the server accepts it. 1.9.x used
-  `INSERT OR UPDATE`, which duplicated rows on a target without a unique index.
 - `delete+insert` matches rows with a null-safe `EXISTS`. 1.9.x matched with
   `IFNULL(key, '') IN (...)`, which deleted nothing for integer keys, so every run duplicated
   rows.
-- New `microbatch` strategy. Event-time filters use IRIS timestamp literals.
-- `insert_overwrite` is removed; its macro was an upsert, not an overwrite.
-- The `HASH` function used by snapshots is ObjectScript, so snapshots need no Embedded Python.
-  It returns the same values as 1.9.x, including for the empty string.
-- Connect-time checks for `MERGE` and `WITH RECURSIVE`. A model that uses `WITH RECURSIVE` on a
-  server that does not accept it fails with a plain message. CTE flattening keeps
-  `WITH RECURSIVE` when it hoists a recursive ephemeral model.
-- Backup tables carry the invocation id like temporary tables, and DDL that meets another
-  process's class lock is retried (issue #3).
-- `materialized_view` models are built as tables, rebuilt on every run; IRIS has no materialized
-  views. Projects written for other warehouses run unchanged. `iris_materialized_view_as: view`
+- `merge` runs as `UPDATE ... FROM` plus `INSERT ... WHERE NOT EXISTS` and needs no index on
+  `unique_key`. 1.9.x used `INSERT OR UPDATE`, which duplicated rows on a target without a unique
+  index, and tables dbt builds have none.
+- Common table expressions with a column list work. The 3.x driver spoke an older xDBC protocol
+  and rewrote most CTEs into subqueries on the client, and IRIS refused the ones it left, such as
+  a CTE with a column list. The adapter now hoists leading CTEs above the `select ... from (...)`
+  wrappers dbt uses for tests and column lookup, and flattens nested CTEs (ephemeral models with
+  their own CTEs) before `CREATE VIEW` and `CREATE TABLE AS`, because IRIS accepts neither shape.
+- Python models run through `exec` of their base64-encoded code inside the IRIS stored procedure.
+  IRIS re-indents every line of a `LANGUAGE PYTHON` body, which added tabs to the continuation
+  lines of multi-line strings, and 1.9.x deleted every line starting with `#`, including lines
+  inside strings.
+- Python models check for `sqlalchemy_iris`, the package whose `iris+emb` dialect they use,
+  instead of `intersystems_iris`. `dbt.ref()` inside a Python model finds quoted relations such as
+  `"schema"."table"`.
+- Snapshots read the snapshot time once per run, with microseconds. Two runs in the same second
+  gave a changed row its predecessor's `dbt_scd_id`.
+- `microbatch`'s event-time filters use IRIS timestamp literals. They compared a `TIMESTAMP`
+  column with strings carrying a timezone offset, and matched no rows.
+- `get_rows_different_sql` compares table contents. In 1.9.x it returned `SELECT 0,0`, so dbt's
+  equality checks between relations could never fail.
+- The Dockerfile pins an image tag that exists (issue #7).
+
+### New
+
+- `microbatch` incremental strategy.
+- `merge` honours `merge_update_columns`, `merge_exclude_columns` and `incremental_predicates`,
+  and uses `MERGE` when the server accepts it.
+- Snapshots follow dbt 1.9's snapshot configuration: `snapshot_meta_column_names`,
+  `dbt_valid_to_current`, a list `unique_key` and the three `hard_deletes` modes. `dbt_scd_id`
+  hashing is unchanged.
+- `materialized_view` models are built as tables, rebuilt on every run, so projects written for
+  other warehouses run unchanged; IRIS has no materialized views. `iris_materialized_view_as: view`
   builds them as views instead, and `table` silences the warning that lists the models left on
   the default.
-- Python models run through `exec` of their base64-encoded code inside the IRIS stored
-  procedure. IRIS re-indents every line of a `LANGUAGE PYTHON` body, which added tabs to the
-  continuation lines of multi-line strings, and 1.9.x deleted every line starting with `#`,
-  including lines inside strings, to work around comment trouble.
-- `profile_template.yml` for `dbt init`. CI runs the dbt-tests-adapter suites against IRIS
-  Community 2026.2 and 2026.3 on Python 3.10 to 3.12 and dbt-core 1.11 and 1.12, plus a Python
-  models job. The Dockerfile pins an image tag that exists (issue #7).
+- The adapter checks once per server whether it accepts `MERGE` and `WITH RECURSIVE`. A model
+  that uses `WITH RECURSIVE` on a server that does not accept it fails before it runs, with a
+  message naming the IRIS version and pointing to a fixed-depth pattern that works on any IRIS.
+  Only SQL errors answer the check; a dropped connection does not.
+- `profile_template.yml` for `dbt init`.
 
-- Connect through `intersystems-irispython` (`iris.dbapi`). The
-  `intersystems_iris` 3.x driver previously downloaded by `requirements-iris.txt`
-  and bundled into the wheel is no longer required; its download URL no longer
-  resolves. The 3.x driver speaks xDBC protocol 65 and rewrites most CTEs into
-  subqueries on the client; IRIS refuses the CTEs it does not rewrite (SQLCODE
-  -385 for a CTE with a column list, protocol 65 where 69 is required; SQLCODE
-  -400 for `WITH RECURSIVE`). The 5.x driver speaks protocol 69.
-- Statements without bindings are executed as `cursor.execute(sql)`; the
-  `intersystems-irispython` driver rejects an explicit `None`.
-- Result rows are copied out of the cursor before dbt reads them. The compiled
-  driver returns `DataRow` proxies that become inaccessible once the cursor is
-  closed; dbt's test utilities read results after that point.
-- IRIS SQL cannot place a `WITH` clause inside a derived table, and its SQL
-  server fails to compile a `WITH` nested inside another CTE's body (SQLCODE
-  -400, `<UNDEFINED> %qinfo("type")`). The adapter now hoists leading CTEs
-  above the `select ... from (...)` wrappers used for tests and column
-  introspection, and flattens nested CTEs (ephemeral models that have their own
-  CTEs) before `CREATE VIEW` and `CREATE TABLE AS`. The old bundled driver did
-  equivalent rewriting client-side.
-- Test fixtures that used multi-row `INSERT ... VALUES (...), (...)`, which
-  IRIS does not accept, now use `INSERT ... SELECT ... UNION ALL`.
-- Unit tests for the connection, row detachment, CTE hoisting and flattening.
-- The wheel ships only the `dbt` packages. 1.9.2 also carried `iris`,
-  `intersystems_iris` and `irisnative`, copied in at build time from the 3.x
-  driver, so installing dbt-iris replaced `intersystems-irispython`'s
-  `iris/__init__.py` and uninstalling it deleted that file. `requirements-iris.txt`
-  and the copy step in `scripts/build-dist.sh` are removed.
-- Python models check for `sqlalchemy_iris`, the package whose `iris+emb`
-  dialect they use, instead of `intersystems_iris`. `dbt.ref()` inside a Python
-  model now finds quoted relations such as `"schema"."table"`.
-- `TestPythonModelIRIS` runs when `DBT_IRIS_PYTHON_MODELS=1`; it needs pandas
-  and sqlalchemy-iris installed in the IRIS server's Python.
+### Changes
+
+- The `HASH` function used by snapshots is ObjectScript, so snapshots need no Embedded Python. It
+  returns the same values as 1.9.x, including for the empty string, so existing snapshot history
+  stays valid.
+- Backup tables carry the invocation id, like temporary tables, and DDL that meets another
+  process's class lock is retried (issue #3).
+- Statements without bindings are run as `cursor.execute(sql)`; the driver rejects an explicit
+  `None`.
+- Result rows are copied out of the cursor before dbt reads them. The driver's rows cannot be
+  read once their cursor is closed, and dbt's test utilities read them after that.
+- CI runs the dbt-tests-adapter suites against IRIS Community 2026.2 and 2026.3 (preview) on
+  Python 3.10 to 3.12 with dbt-core 1.11 and 1.12, against 2026.1 on Python 3.12 with dbt-core
+  1.12, and runs a Python models job.
+
+### dbt Fusion (preview)
+
+- Schema creation and lookup run as SQL macros, so dbt Fusion can run them without the adapter's
+  Python code. dbt-core keeps the Python methods and batched `INSERT`s. Using dbt Fusion with IRIS
+  needs an IRIS adapter built for dbt Fusion, which is not published yet.

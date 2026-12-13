@@ -8,7 +8,7 @@ meta:
   pypi_package: "dbt-iris"
   min_core_version: "v1.10.0"
   cloud_support: "Not Supported"
-  min_supported_version: "IRIS 2026.2"
+  min_supported_version: "IRIS 2026.1"
   slack_channel_name: "n/a"
   slack_channel_link: "https://getdbt.slack.com/archives/C030A0UF5LM"
   platform_name: "InterSystems IRIS"
@@ -18,7 +18,7 @@ meta:
 <!-- Draft for a pull request to dbt-labs/docs.getdbt.com at
      website/docs/docs/local/connect-data-platform/iris-setup.md -->
 
-import SetUpPages from '/snippets/_setup-pages-intro.md';
+import SetUpPages from '/snippets/\_setup-pages-intro.md';
 
 <SetUpPages meta={frontMatter.meta} />
 
@@ -29,7 +29,8 @@ python -m pip install dbt-core dbt-iris
 ```
 
 `pip install dbt-iris` also installs `intersystems-irispython`, the InterSystems DB-API driver
-the adapter connects through. dbt-iris 2.0 needs dbt-core 1.10 or later and Python 3.10 or later.
+the adapter connects through. dbt-iris 2.1.0 needs dbt-core 1.10 or later, Python 3.10 or later
+and InterSystems IRIS 2026.1 or later. It is tested on IRIS 2026.1, 2026.2 and 2026.3.
 
 ## Connecting to InterSystems IRIS
 
@@ -48,16 +49,16 @@ my_project:
       threads: 4
 ```
 
-| Setting    | Required | Aliases              | Meaning                                                    |
-| ---------- | -------- | -------------------- | ---------------------------------------------------------- |
-| `type`     | yes      |                      | `iris`                                                     |
-| `hostname` | yes      | `host`, `server`     | Host name or address of the IRIS server                    |
-| `port`     | yes      |                      | Superserver port, 1972 by default                          |
-| `database` | yes      | `namespace`          | IRIS namespace                                             |
-| `username` | yes      | `user`               | IRIS user                                                  |
-| `password` | yes      | `pass`               | Password                                                   |
-| `schema`   | yes      |                      | SQL schema dbt builds models in                            |
-| `threads`  | no       |                      | Models built at once, 1 by default                         |
+| Setting    | Required | Aliases          | Meaning                                                    |
+| ---------- | -------- | ---------------- | ---------------------------------------------------------- |
+| `type`     | yes      |                  | `iris`                                                     |
+| `hostname` | yes      | `host`, `server` | Host name or address of the IRIS server                    |
+| `port`     | yes      |                  | Superserver port, 1972 by default                          |
+| `database` | yes      | `namespace`      | IRIS namespace, such as `USER` (not an IRIS database file) |
+| `username` | yes      | `user`           | IRIS user                                                  |
+| `password` | yes      | `pass`           | Password                                                   |
+| `schema`   | yes      |                  | SQL schema dbt builds models in                            |
+| `threads`  | no       |                  | Models built at once, 1 by default                         |
 
 Check the connection with `dbt debug`.
 
