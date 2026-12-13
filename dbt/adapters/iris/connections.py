@@ -15,11 +15,12 @@ from dbt.adapters.events.types import ConnectionUsed, SQLQuery, SQLQueryStatus
 from dbt_common.helper_types import Port
 
 from dbt.adapters.iris import capabilities
+from dbt.adapters.iris import group_by_numbers
+from dbt.adapters.iris import union_types
 from mashumaro.jsonschema.annotations import Maximum, Minimum
 from typing_extensions import Annotated
 
 logger = AdapterLogger("iris")
-
 
 # Another process compiling the same class (two dbt runs replacing one view or table at once)
 # makes DDL fail with ERROR #5864 "... open for editing" or #5803 "failed to acquire exclusive
@@ -30,11 +31,16 @@ _LOCK_ERRORS = ("ERROR #5864", "ERROR #5803", "open for editing")
 # missing for a moment (IRIS 2026.2).
 _TRANSIENT_DDL_ERRORS = ("ERROR #5351",)
 _DDL = re.compile(r"^\s*(/\*.*?\*/\s*)*(create|drop|alter)\b", re.IGNORECASE | re.DOTALL)
+# IRIS's adaptive mode tunes a table the first time it is queried, and a background worker then
+# regenerates the table's stale cached queries while holding their metadata lock. A Prepare in
+# that window fails with SQLCODE -114 (IRIS 2026.1 to 2026.3). The statement never ran, so any
+# statement is safe to send again.
+_PREPARE_LOCK_TIMEOUT = "Lock Timeout attempting to acquire shared lock on Cached Query metadata"
 
 
 def _is_class_lock_conflict(exc: BaseException, sql: str = "") -> bool:
     text = str(exc)
-    if any(marker in text for marker in _LOCK_ERRORS):
+    if any(marker in text for marker in _LOCK_ERRORS) or _PREPARE_LOCK_TIMEOUT in text:
         return True
     return bool(_DDL.match(sql)) and any(marker in text for marker in _TRANSIENT_DDL_ERRORS)
 
@@ -45,8 +51,32 @@ def _server_key(connection):
 
 
 def _dbapi():
-    """`iris.dbapi` from intersystems-irispython, the only driver the adapter uses."""
     return importlib.import_module("iris.dbapi")
+
+
+def _describe(handle, sql: str):
+    """The cursor description of a zero-row query, or None if IRIS cannot run it."""
+    try:
+        cursor = handle.cursor()
+        try:
+            cursor.execute(sql)
+            return cursor.description
+        finally:
+            cursor.close()
+    except Exception as e:
+        logger.debug(f"dbt-iris: could not describe a UNION branch: {e}")
+        return None
+
+
+def connect(credentials):
+    """A new driver connection for the profile's credentials."""
+    return _dbapi().connect(
+        hostname=credentials.hostname,
+        port=credentials.port,
+        namespace=credentials.database,
+        username=credentials.username,
+        password=credentials.password,
+    )
 
 
 @dataclass
@@ -121,17 +151,8 @@ class IRISConnectionManager(SQLConnectionManager):
             logger.debug("Connection is already open, skipping open.")
             return connection
 
-        credentials = connection.credentials
-        kwargs = {}
-
-        kwargs["hostname"] = credentials.hostname
-        kwargs["port"] = credentials.port
-        kwargs["namespace"] = credentials.database
-        kwargs["username"] = credentials.username
-        kwargs["password"] = credentials.password
-
         try:
-            connection.handle = _dbapi().connect(**kwargs)
+            connection.handle = connect(connection.credentials)
             connection.state = "open"
         except Exception as e:
             raise FailedToConnectError(str(e))
@@ -199,6 +220,9 @@ class IRISConnectionManager(SQLConnectionManager):
                 ),
                 lambda: capabilities.server_version(_server_key(connection), connection.handle),
             )
+            if bindings is None:
+                group_by_numbers.check(sql)
+                union_types.check(sql, lambda q: _describe(connection.handle, q))
             cursor = connection.handle.cursor()
             many = (
                 bindings
@@ -217,10 +241,15 @@ class IRISConnectionManager(SQLConnectionManager):
                     break
                 except Exception as e:
                     if attempt == _LOCK_RETRIES or not _is_class_lock_conflict(e, sql):
+                        capabilities.check_cte_failure(
+                            sql,
+                            e,
+                            lambda: capabilities.server_version(
+                                _server_key(connection), connection.handle
+                            ),
+                        )
                         raise
-                    logger.debug(
-                        f"dbt-iris: class lock held by another process, retry {attempt + 1}"
-                    )
+                    logger.debug(f"dbt-iris: lock held by another process, retry {attempt + 1}")
                     time.sleep(min(0.25 * (2**attempt), 4.0))
 
             fire_event(

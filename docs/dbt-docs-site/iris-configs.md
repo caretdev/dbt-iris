@@ -80,6 +80,28 @@ It gives the same rows as the recursive form for hierarchies up to `max_depth` d
 nodes are left out, so set `max_depth` to at least the deepest level you have. For hierarchies of
 unknown depth, a Python model can walk the tree instead.
 
+## Seeds
+
+IRIS string columns compare without regard to case by default: `'female' = 'Female'` is true,
+and `GROUP BY` returns the upper-case form (`'FEMALE'`). For seeds, `iris_collation` chooses:
+
+| `iris_collation`   | Seed string columns                                              |
+| ------------------ | ---------------------------------------------------------------- |
+| not set, `default` | IRIS default: case-insensitive comparison, upper-case `GROUP BY` |
+| `exact`            | Keep their case in `GROUP BY` and compare case-sensitively       |
+
+Tables and views built from the seed inherit the collation. Any other value fails the seed
+before it is created.
+
+```yaml
+seeds:
+  my_project:
+    +iris_collation: exact
+```
+
+On every IRIS build tested, a view that groups by an `exact` column fails with SQLCODE -400 when
+it is used in `EXCEPT` or in a correlated `NOT EXISTS`. dbt's own data tests use neither.
+
 ## Snapshots
 
 Snapshots support the `check` and `timestamp` strategies, a multi-column `unique_key`,
@@ -107,6 +129,16 @@ The adapter rewrites these where dbt generates them:
   with their own CTEs).
 - Multi-row `INSERT ... VALUES (...), (...)`. Seeds use `executemany`; in your own SQL write
   `INSERT ... SELECT ... UNION ALL`.
+
+The adapter refuses this one, because IRIS accepts it and stores wrong values:
+
+- A `UNION` that gives a column a `DATE` or `TIME` in one branch and text, a number or the other
+  of the two in another. A table built from it holds the date's internal day number
+  (`'66154'` for 2022-02-14) or the time's seconds (`'36672'`), with no error. Before it builds a
+  `table` or `incremental` model, the adapter reads each branch's column types and fails the model
+  with a message naming the column. Cast the column to one type in every branch. A `NULL` branch
+  is fine. The check does not see `POSIXTIME` columns, or a `UNION` whose branches cannot run on
+  their own, such as one inside a correlated subquery.
 
 ## Running dbt more than once at a time
 

@@ -15,6 +15,8 @@ from dbt.adapters.iris import IRISColumn
 from dbt.adapters.iris import IRISRelation
 from dbt.adapters.iris import capabilities
 from dbt.adapters.iris import materialized_view
+from dbt.adapters.iris import union_types
+from dbt.adapters.iris import connections
 from dbt.adapters.iris.connections import _server_key
 
 LIST_SCHEMAS_MACRO_NAME = "list_schemas"
@@ -170,6 +172,93 @@ def split_leading_ctes(sql: str) -> Tuple[str, str]:
     return sql[:close], body
 
 
+_WITH_KW = re.compile(r"with(?:\s+recursive)?\b", re.IGNORECASE)
+_RECURSIVE_KW = re.compile(r"with\s+recursive\b", re.IGNORECASE)
+_CTE_NAME = re.compile(r'\s*("[^"]*"|[\w%$]+)')
+_CTE_AS = re.compile(r"\s*as\s*\(", re.IGNORECASE)
+
+
+def _skip_space(text: str, i: int) -> int:
+    while i < len(text) and text[i].isspace():
+        i += 1
+    return i
+
+
+def _with_list(sql: str, masked: str, close_of: dict, start: int):
+    """Parse the WITH list starting at start: (recursive, [(cte start, cte end, name, body
+    open)], end), or None when the text there is not a WITH list."""
+    m = _WITH_KW.match(masked, start)
+    if not m:
+        return None
+    recursive = bool(_RECURSIVE_KW.match(masked, start))
+    i, ctes = m.end(), []
+    while True:
+        name = _CTE_NAME.match(sql, i)
+        if not name:
+            return None
+        cte_start, i = name.start(1), name.end()
+        j = _skip_space(masked, i)
+        if masked.startswith("(", j):  # a column list
+            i = close_of.get(j, j) + 1
+        as_paren = _CTE_AS.match(masked, i)
+        if not as_paren:
+            return None
+        end = close_of.get(as_paren.end() - 1)
+        if end is None:
+            return None
+        ctes.append((cte_start, end + 1, name.group(1).strip('"').lower(), as_paren.end() - 1))
+        i = _skip_space(masked, end + 1)
+        if not masked.startswith(",", i):
+            return recursive, ctes, end + 1
+        i += 1
+
+
+def _hoist_subquery_ctes(sql: str) -> str:
+    """Lift a WITH out of a subquery (derived table, IN, UNION branch, scalar subquery) into the
+    statement's top-level WITH, which IRIS accepts. A subquery whose CTE names are already in use
+    is left alone: renaming would mean rewriting its references."""
+    for _ in range(100):
+        masked = union_types._mask(sql)
+        close_of = dict(union_types._pairs(masked))
+        lead = _skip_space(masked, 0)
+        top = _with_list(sql, masked, close_of, lead)
+        top_ctes = top[1] if top else []
+        top_names = {cte[2] for cte in top_ctes}
+        top_bodies = {cte[3] for cte in top_ctes}  # nested CTE bodies: flatten_nested_ctes
+        candidates = [
+            (o, c) for o, c in close_of.items()
+            if o not in top_bodies and _WITH_KW.match(masked, _skip_space(masked, o + 1))
+        ]  # fmt: skip
+        innermost = [
+            (o, c) for o, c in candidates
+            if not any(o < o2 and c2 < c for o2, c2 in candidates)
+        ]  # fmt: skip
+        changed = False
+        for o, c in sorted(innermost, reverse=True):
+            inner = _with_list(sql, masked, close_of, _skip_space(masked, o + 1))
+            if not inner or inner[2] > c:
+                continue
+            inner_recursive, inner_ctes, inner_end = inner
+            if {cte[2] for cte in inner_ctes} & top_names:
+                continue
+            ctes_text = ", ".join(sql[cte[0] : cte[1]].strip() for cte in inner_ctes)
+            out = sql[: o + 1] + sql[inner_end:c].strip() + sql[c:]
+            owner = next((cte[0] for cte in top_ctes if cte[0] <= o < cte[1]), None)
+            if owner is not None:
+                out = out[:owner] + ctes_text + ", " + out[owner:]
+            elif top:
+                out = out[: top[2]] + ", " + ctes_text + out[top[2] :]
+            else:
+                out = out[:lead] + "with " + ctes_text + " " + out[lead:]
+            if inner_recursive and not (top and top[0]):
+                out = re.sub(r"^(\s*)with\b", r"\1with recursive", out, count=1, flags=re.I)
+            sql, changed = out, True
+            break
+        if not changed:
+            return sql
+    return sql
+
+
 def flatten_nested_ctes(sql: str) -> str:
     """Hoist CTEs defined inside another CTE's body into the outer WITH list.
 
@@ -180,6 +269,7 @@ def flatten_nested_ctes(sql: str) -> str:
     placed before the CTE that referenced them, preserving order. SQL without
     a leading WITH, or without nesting, is returned unchanged.
     """
+    sql = _hoist_subquery_ctes(sql)
     parsed = _SqlScanner(sql).parse_leading_with()
     if parsed is None:
         return sql
@@ -270,6 +360,41 @@ class IRISAdapter(SQLAdapter):
         return split_leading_ctes(flatten_nested_ctes(sql))
 
     @available
+    def purge_cached_queries(self, relation) -> None:
+        """Drop the cached queries on relation after its columns changed, from a second connection.
+
+        On IRIS 2026.3 and later, for a user with %All, a statement another connection had run on
+        the table fails with "Invalid number of parameters" when it runs again on a new connection
+        after ALTER TABLE ... ADD COLUMN. PURGE CACHED QUERIES BY TABLE clears it, but only when it
+        comes from a connection other than the one that ran the ALTER. Best effort: a failure here
+        is logged and never fails the run. Releases before 2026.3 do not have the defect, so the
+        purge, and its second connection, is skipped there.
+        """
+        connection = self.connections.get_thread_connection()
+        found = capabilities.release(
+            capabilities.server_version(_server_key(connection), connection.handle)
+        )
+        if found is not None and found < (2026, 3):
+            return
+        sql = f"purge cached queries by table {relation}"
+        try:
+            handle = connections.connect(connection.credentials)
+        except Exception as e:
+            logger.debug(f"{sql}: could not connect: {e}")
+            return
+        try:
+            cursor = handle.cursor()
+            cursor.execute(sql)
+            cursor.close()
+        except Exception as e:
+            logger.debug(f"{sql}: {e}")
+        finally:
+            try:
+                handle.close()
+            except Exception:
+                pass
+
+    @available
     def materialized_view_mode(self, value) -> str:
         """'table' or 'view' for iris_materialized_view_as; anything else is a compile error."""
         return materialized_view.resolve_mode(value)
@@ -340,7 +465,20 @@ class IRISAdapter(SQLAdapter):
         return f"dateadd('{interval}', {number}, {add_to})"
 
     def create_schema(self, schema_relation: BaseRelation) -> None:
-        self.execute_macro("create_function_hash", kwargs={})
+        """IRIS creates a schema with its first table; this installs HASH() for snapshots. IRIS
+        refuses CREATE FUNCTION with ObjectScript code (SQLCODE -99) to a user without
+        %Developer. Only snapshots use HASH, so that refusal is a warning, not a failed run."""
+        try:
+            self.execute_macro("create_function_hash", kwargs={})
+        except DbtRuntimeError as e:
+            if capabilities.sqlcode(e) != -99:
+                raise
+            logger.warning(
+                "dbt-iris: could not install the HASH() SQL function that snapshots use: this "
+                "IRIS user may not create functions with ObjectScript code. SQL models, seeds "
+                "and tests run; snapshots and Python models need a user with the %Developer "
+                "role (for snapshots, HASH() installed once by such a user is enough)."
+            )
 
     def drop_schema(self, schema_relation) -> None:
         try:
@@ -395,24 +533,34 @@ class IRISAdapter(SQLAdapter):
         """Row-count difference and number of rows in one relation but not the other, both
         directions, as dbt's test helper check_relations_equal expects.
 
-        A bare EXCEPT on IRIS compares strings under SQLUPPER (case and trailing spaces
+        A bare comparison on IRIS treats strings under SQLUPPER (case and trailing spaces
         ignored), never matches a stream column, and compares a DATE with a VARCHAR by the
         DATE's internal value. So each column is normalised by its own type on each side:
-        strings exact, streams by content, dates and times as their ODBC text."""
+        strings exact, streams by content, dates and times as their ODBC text.
+
+        The rows on one side only are counted with UNION ALL and GROUP BY, not EXCEPT: on IRIS
+        2026.1 to 2026.3, EXCEPT (and NOT EXISTS) over a view that groups by an %EXACT-collated
+        column fails with SQLCODE -400 <UNDEFINED>. A group that only one side contributes to is
+        a distinct row in one relation and not the other, which is what EXCEPT counted.
+        except_operator is accepted for dbt's signature and not used."""
         columns_a = self.get_columns_in_relation(relation_a)
         columns_b = self.get_columns_in_relation(relation_b)
         names = column_names or [c.name for c in columns_a]
 
-        def select_list(columns) -> str:
+        def expressions(columns) -> List[str]:
             types = {c.name.lower(): (c.dtype or "").lower() for c in columns}
-            return ", ".join(_comparable(self.quote(n), types.get(n.lower(), "")) for n in names)
+            return [_comparable(self.quote(n), types.get(n.lower(), "")) for n in names]
 
-        a, b, op = relation_a, relation_b, except_operator
-        cols_a, cols_b = select_list(columns_a), select_list(columns_b)
+        a, b = relation_a, relation_b
+        aliases = [f"dbt_iris_c{i}" for i in range(1, len(names) + 1)]
+        side_a = ", ".join(f"{e} as {alias}" for e, alias in zip(expressions(columns_a), aliases))
+        side_b = ", ".join(expressions(columns_b))
         return (
             f"select (select count(*) from {a}) - (select count(*) from {b}), "
-            f"(select count(*) from (select {cols_a} from {a} {op} select {cols_b} from {b}) x) + "
-            f"(select count(*) from (select {cols_b} from {b} {op} select {cols_a} from {a}) y)"
+            f"(select count(*) from (select {', '.join(aliases)} from ("
+            f"select {side_a}, 1 as dbt_iris_side from {a} "
+            f"union all select {side_b}, 2 from {b}"
+            f") z group by {', '.join(aliases)} having min(dbt_iris_side) = max(dbt_iris_side)) x)"
         )
 
     def get_missing_columns(

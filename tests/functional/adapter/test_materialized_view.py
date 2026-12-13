@@ -29,12 +29,6 @@ def _count(project, name="mv"):
     return n
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="on IRIS 2026.3 the select after a rebuild can fail with 'Invalid number of parameters' "
-    "(a cached query from another connection); fixed when the adapter purges cached queries "
-    "after a rename, later in this series",
-)
 class TestMaterializedViewAsTable:
     @pytest.fixture(scope="class")
     def models(self):
