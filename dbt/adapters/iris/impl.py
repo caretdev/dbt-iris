@@ -304,6 +304,16 @@ def flatten_nested_ctes(sql: str) -> str:
     return head + ",\n".join(f"{h} as ({b})" for h, b in flat) + "\n" + body.lstrip("\n")
 
 
+def limit_needs_subquery(sql: str) -> bool:
+    """True for a query with no FROM of its own, on which IRIS refuses LIMIT (SQLCODE -422).
+    With ORDER BY the query is left alone: IRIS rejects that inside a subquery without TOP."""
+    top = union_types._mask(sql)
+    count = 1
+    while count:  # drop parenthesized text, innermost first
+        top, count = re.subn(r"\([^()]*\)", " ", top)
+    return not re.search(r"\bfrom\b|\border\s+by\b", top, re.IGNORECASE)
+
+
 def python_procedure_body(code: str, name: str) -> str:
     """The body of the stored procedure that runs a Python model inside IRIS.
 
@@ -352,6 +362,11 @@ class IRISAdapter(SQLAdapter):
         """For CREATE VIEW / CREATE TABLE AS: IRIS accepts a leading WITH but
         not a WITH nested inside a CTE body (ephemeral model with its own CTEs)."""
         return flatten_nested_ctes(sql)
+
+    @available
+    def limit_needs_subquery(self, sql: str):
+        """For `dbt show`: see limit_needs_subquery."""
+        return limit_needs_subquery(sql)
 
     @available
     def split_leading_ctes(self, sql: str):

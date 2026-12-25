@@ -47,10 +47,11 @@ def _setup_call_kw(name):
 
 
 class TestRelease210(unittest.TestCase):
-    def test_version_is_2_1_0(self):
+    def test_version_is_2_1_or_later(self):
+        # The release workflow raises the version on main after each release
         attrs = {}
         exec((ROOT / "dbt/adapters/iris/__version__.py").read_text(), attrs)
-        self.assertEqual(attrs["version"], "2.1.0")
+        self.assertGreaterEqual(tuple(int(n) for n in attrs["version"].split(".")[:2]), (2, 1))
 
     def test_install_requires(self):
         self.assertEqual(

@@ -1,6 +1,11 @@
 # Changelog
 
-## 2.1.0 (unreleased)
+## 2.1.1 (unreleased)
+
+- `dbt show` works on a query with no `FROM`, such as `select 1`. IRIS refuses `LIMIT` there
+  (SQLCODE -422), so the adapter limits such a query from outside.
+
+## 2.1.0 (2026-12-18)
 
 dbt-iris 2.1.0 connects only through the InterSystems driver `intersystems-irispython`, fixes
 two incremental strategies that added duplicate rows, and adds `microbatch`, current snapshot
