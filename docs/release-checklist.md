@@ -57,10 +57,12 @@ Run these in order once every pull request in the 2.1.0 stack is merged.
 3. Replace "(unreleased)" in the `CHANGELOG.md` heading with the release date.
 4. If a dbt Fusion IRIS adapter has been published, update "dbt Fusion (preview)" in
    `README.md` and `CHANGELOG.md` to link to it; otherwise leave it as written.
-5. Build, check and publish: `scripts/build-dist.sh`, `twine check dist/*`, then upload to PyPI.
+5. Publish a GitHub release tagged `v2.1.0`, with the `CHANGELOG.md` entry as its notes. The
+   release workflow sets the version from the tag, builds the wheel and sdist, runs
+   `twine check`, and uploads to PyPI. Do not upload by hand as well: PyPI refuses a second
+   upload of the same version, and the workflow's upload would fail.
 6. Install the published wheel into a fresh environment that has 1.9.2, and follow "Upgrading
    from 1.9.x" in `README.md` step by step, so the documented `pip` steps are checked against
    the real package.
-7. Tag the release `v2.1.0` and create the GitHub release from the `CHANGELOG.md` entry.
-8. Open the docs.getdbt.com pull request with the three files in `docs/dbt-docs-site/`, then
+7. Open the docs.getdbt.com pull request with the three files in `docs/dbt-docs-site/`, then
    switch the README links to the published pages once it is merged.

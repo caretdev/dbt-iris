@@ -1,6 +1,11 @@
 # Changelog
 
-## 2.1.0 (unreleased)
+## 2.1.1 (unreleased)
+
+- `dbt show` works on a query with no `FROM`, such as `select 1`. IRIS refuses `LIMIT` there
+  (SQLCODE -422), so the adapter limits such a query from outside.
+
+## 2.1.0 (2026-12-18)
 
 dbt-iris 2.1.0 connects only through the InterSystems driver `intersystems-irispython`, fixes
 two incremental strategies that added duplicate rows, and adds `microbatch`, current snapshot
@@ -34,9 +39,10 @@ entry lists those changes too, so it covers everything since 1.9.x.
 - Common table expressions with a column list work. The 3.x driver spoke an older xDBC protocol
   and rewrote most CTEs into subqueries on the client, and IRIS refused the ones it left, such as
   a CTE with a column list. The adapter now hoists leading CTEs above the `select ... from (...)`
-  wrappers dbt uses for tests and column lookup, and flattens nested CTEs (ephemeral models with their own CTEs) and lifts a `WITH` out of a
-  subquery (derived table, `IN`, `UNION` branch, scalar subquery) before `CREATE VIEW` and
-  `CREATE TABLE AS`, because IRIS accepts none of these shapes.
+  wrappers dbt uses for tests and column lookup, flattens nested CTEs (ephemeral models with
+  their own CTEs), and lifts a `WITH` out of a subquery (derived table, `IN`, `UNION` branch,
+  scalar subquery) before `CREATE VIEW` and `CREATE TABLE AS`, because IRIS accepts none of these
+  shapes.
 - Python models run through `exec` of their base64-encoded code inside the IRIS stored procedure.
   IRIS re-indents every line of a `LANGUAGE PYTHON` body, which added tabs to the continuation
   lines of multi-line strings, and 1.9.x deleted every line starting with `#`, including lines
@@ -83,11 +89,10 @@ entry lists those changes too, so it covers everything since 1.9.x.
   that uses `WITH RECURSIVE` on a server that does not accept it fails before it runs, with a
   message naming the IRIS version and pointing to a fixed-depth pattern that works on any IRIS.
   Only SQL errors answer the check; a dropped connection does not.
-- On IRIS releases before 2026.1, a statement that fails because of a `WITH` clause (IRIS
-  2024.3, 2025.2 and 2025.3 refuse a view that starts with `WITH`; 2024.1 and 2025.1 mishandle
-  some CTEs)
-  fails with a message naming the IRIS release and the 2026.1 minimum, followed by the IRIS
-  error. 2026.1 and later are unaffected.
+- On IRIS releases before 2026.1, a statement that fails because of a `WITH` clause fails with a
+  message naming the IRIS release and the 2026.1 minimum, followed by the IRIS error. IRIS
+  2024.3, 2025.2 and 2025.3 refuse a view that starts with `WITH`, and 2024.1 and 2025.1
+  mishandle some CTEs. 2026.1 and later are unaffected.
 - `profile_template.yml` for `dbt init`.
 
 ### Changes
